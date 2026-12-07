@@ -113,9 +113,9 @@ namespace SteelMarksCompiler
         {
             if (_isRussian)
             {
-                Text = "Объединение SteelStructureDATA (.XLSB) v3.0";
+                Text = "Объединение SteelStructureDATA (.XLSB) v3.1";
                 lblTitle.Text = "Объединение листов SteelStructureDATA в .XLSB";
-                lblSubInfo.Text = "Фильтр колонки V (5 позиций) • Авто-разбивка по 900 000 строк на лист";
+                lblSubInfo.Text = "Фильтр колонки AN (12 позиций + пустые) • Авто-разбивка по 900 000 строк";
                 btnSelectFiles.Text = "Выбрать файлы (.xlsb / .xlsx) и объединить";
                 btnCancel.Text = "Отмена";
                 chkOpenAfter.Text = "Открыть готовый файл .xlsb после завершения";
@@ -123,9 +123,9 @@ namespace SteelMarksCompiler
             }
             else
             {
-                Text = "SteelStructureDATA Merger (.XLSB) v3.0";
+                Text = "SteelStructureDATA Merger (.XLSB) v3.1";
                 lblTitle.Text = "Merge SteelStructureDATA Sheets to .XLSB";
-                lblSubInfo.Text = "Column V Filter (5 items) • Auto-split every 900,000 rows per sheet";
+                lblSubInfo.Text = "Column AN Filter (12 items + Blanks) • Auto-split every 900,000 rows per sheet";
                 btnSelectFiles.Text = "Select Workbooks (.xlsb / .xlsx) & Merge";
                 btnCancel.Text = "Cancel";
                 chkOpenAfter.Text = "Open output .xlsb file after completion";
@@ -170,12 +170,12 @@ namespace SteelMarksCompiler
                 string summary = _isRussian
                     ? $"Объединение завершено за {sw.Elapsed.TotalSeconds:F2} сек.!\n\n" +
                       $"• Сохранено строк: {res.KeptRows:N0}\n" +
-                      $"• Удалено по фильтру (колонка V): {res.RemovedRows:N0}\n" +
+                      $"• Исключено по фильтру (колонка AN): {res.RemovedRows:N0}\n" +
                       $"• Создано листов (лимит 900 тыс.): {res.SheetsCreated}\n\n" +
                       $"Файл: {res.FinalSavedPath}"
                     : $"Merge completed in {sw.Elapsed.TotalSeconds:F2} sec.!\n\n" +
                       $"• Kept rows: {res.KeptRows:N0}\n" +
-                      $"• Filtered out (Column V): {res.RemovedRows:N0}\n" +
+                      $"• Filtered out (Column AN): {res.RemovedRows:N0}\n" +
                       $"• Sheets created (900k limit): {res.SheetsCreated}\n\n" +
                       $"Saved to: {res.FinalSavedPath}";
 
