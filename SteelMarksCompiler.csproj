@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net8.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <OptimizationPreference>Speed</OptimizationPreference>
+    <TieredCompilationQuickJit>true</TieredCompilationQuickJit>
+
+    <AssemblyTitle>Steel Marks Compiler</AssemblyTitle>
+    <Product>Steel Structures BOM Aggregator</Product>
+    <Description>Инструмент сверки и сводной статистики металлоконструкций</Description>
+    <Company>Engineering Tools</Company>
+    <Version>2.0.0</Version>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="ClosedXML" Version="0.104.2" />
+    <PackageReference Include="ExcelDataReader" Version="3.7.0" />
+    <PackageReference Include="System.Text.Encoding.CodePages" Version="8.0.0" />
+  </ItemGroup>
+</Project>
