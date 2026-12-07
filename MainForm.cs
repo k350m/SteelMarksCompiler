@@ -161,7 +161,7 @@ namespace SteelMarksCompiler
             try
             {
                 var sw = Stopwatch.StartNew();
-                var res = await Task.Run(() => SteelProcessor.ProcessFiles(ofd.FileNames, outPath, _isRussian, progress, _cts.Token));
+                var res = await Task.Run(() => SteelProcessor.MergeAndFilterSheets(ofd.FileNames, outPath, _isRussian, progress, _cts.Token));
                 sw.Stop();
 
                 if (chkOpenAfter.Checked && File.Exists(res.FinalSavedPath))
