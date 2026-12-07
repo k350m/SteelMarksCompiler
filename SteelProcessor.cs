@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using ClosedXML.Excel;
 using ExcelDataReader;
@@ -12,16 +13,27 @@ namespace SteelMarksCompiler
     public static class SteelProcessor
     {
         private const int MAX_ROWS_PER_SHEET = 900_000;
+        private const int COL_AN_INDEX = 39; // Колонка AN (40-й столбец, 0-based = 39)
 
-        // Точный список 5 исключаемых позиций из колонки V (индекс 21)
-        private static readonly HashSet<string> ExcludedColumnV = new(StringComparer.OrdinalIgnoreCase)
+        // Точный список 12 отмеченных галочкой позиций из колонки AN (все двойные пробелы нормализованы в один)
+        private static readonly HashSet<string> IncludedColumnAN = new(StringComparer.OrdinalIgnoreCase)
         {
-            "Painting of bolt connection",
-            "Touch up of primary steel structures for pipe racks",
-            "Touch up of primary steel structures for steel buildings and shelters",
-            "Touch up of secondary steel structures",
-            "Touch up primary metal structures for equipment"
+            "Accessories Steel Installation For Static Equipment",
+            "Accessories steel installation(Gratings,Ladders,Railings)-N20-Equipment structures",
+            "Installation of Primary Steel Structures for Steel Buildings and Shelters",
+            "Installation of secondary accessories Steel Structures for Steel Buildings and Shelters",
+            "Installation-N20-Erection and alignment of primary steel structures for equipment",
+            "KM2 Erection and alignment of secondary steel structures for Accessories (Gratings,Ladders,Railings)",
+            "KM2 Erection and alignment of secondary steel structures for supports etc.",
+            "Metal panel cladding insulated-Sandwich panel",
+            "Metal panel wall cladding un-insulated (Single Sheet) including accessories",
+            "Primary and secondary accessories steel installation inc. preassembly steel works and shimming",
+            "Primary steel installation inc preassembly steel works and shimming",
+            "Secondary accessories steel installation(Gratings,Ladders,Railings)"
         };
+
+        private static string NormalizeSpaces(string text) =>
+            Regex.Replace(text.Trim(), @"\s{2,}", " ");
 
         public static (long KeptRows, long RemovedRows, int SheetsCreated, string FinalSavedPath) MergeAndFilterSheets(
             string[] filePaths, string targetXlsbPath, bool isRussian, IProgress<(int pct, string msg)> progress, CancellationToken ct)
@@ -66,7 +78,6 @@ namespace SteelMarksCompiler
                         int fieldCount = reader.FieldCount;
                         if (fieldCount > maxColsDetected) maxColsDetected = fieldCount;
 
-                        // Захватываем оригинальную шапку (строки 1-4) из первого файла
                         if (rowIdx <= 4)
                         {
                             if (f == 0)
@@ -89,15 +100,17 @@ namespace SteelMarksCompiler
                                 : $"File {f + 1}/{filePaths.Length} ({fileName}) | Kept rows: {totalKept:N0} | Sheet #{sheetIndex}"));
                         }
 
-                        // Проверяем колонку V (0-based индекс = 21)
-                        string colV = fieldCount > 21 ? (reader.GetValue(21)?.ToString()?.Trim() ?? "") : "";
-                        if (colV.Length > 0 && ExcludedColumnV.Contains(colV))
+                        // Проверяем колонку AN (0-based индекс = 39): оставляем только отмеченные галочкой и пустые (Blanks)
+                        string rawAN = fieldCount > COL_AN_INDEX ? (reader.GetValue(COL_AN_INDEX)?.ToString() ?? "") : "";
+                        string normAN = NormalizeSpaces(rawAN);
+
+                        bool isAllowed = normAN.Length == 0 || IncludedColumnAN.Contains(normAN);
+                        if (!isAllowed)
                         {
                             totalRemoved++;
                             continue;
                         }
 
-                        // Копируем всю строку целиком без изменений
                         var rowData = new object?[fieldCount];
                         for (int c = 0; c < fieldCount; c++)
                             rowData[c] = reader.GetValue(c);
@@ -112,7 +125,6 @@ namespace SteelMarksCompiler
                             rowBuffer.Clear();
                         }
 
-                        // Достигнут лимит 900,000 строк -> создаем новый лист
                         if (rowsInCurrentSheet >= MAX_ROWS_PER_SHEET)
                         {
                             if (rowBuffer.Count > 0)
@@ -131,7 +143,6 @@ namespace SteelMarksCompiler
                     break;
                 } while (reader.NextResult());
             }
-
             if (rowBuffer.Count > 0)
             {
                 FlushBufferToSheet(wsCurrent, rowBuffer, rowsInCurrentSheet - rowBuffer.Count);
@@ -151,6 +162,7 @@ namespace SteelMarksCompiler
             progress?.Report((100, isRussian ? "Готово!" : "Completed!"));
             return (totalKept, totalRemoved, sheetIndex, finalPath);
         }
+
         private static void WriteHeaderToSheet(IXLWorksheet ws, List<object?[]> headerRows)
         {
             for (int r = 0; r < headerRows.Count; r++)
@@ -181,7 +193,7 @@ namespace SteelMarksCompiler
 
         private static void FormatSheetHeaderAndFreeze(IXLWorksheet ws, int colCount)
         {
-            if (colCount < 1) colCount = 35;
+            if (colCount < 1) colCount = 42;
             var hdrRange = ws.Range(1, 1, 4, colCount);
             hdrRange.Style.Font.FontName = "Segoe UI";
             hdrRange.Style.Font.FontSize = 9;
@@ -219,7 +231,6 @@ namespace SteelMarksCompiler
                 workbooks = excelApp.Workbooks;
                 wb = workbooks.Open(sourceXlsx);
 
-                // 50 = xlExcel12 (.xlsb бинарный формат)
                 wb.SaveAs(targetXlsb, 50);
                 wb.Close(false);
                 excelApp.Quit();
