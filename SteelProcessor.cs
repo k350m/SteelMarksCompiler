@@ -1,54 +1,55 @@
 using System;
-using System.Collections.Concurrent;
 using System.Collections.Generic;
-using System.Globalization;
 using System.IO;
-using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
-using System.Threading.Tasks;
 using ClosedXML.Excel;
 using ExcelDataReader;
 
 namespace SteelMarksCompiler
 {
-    public sealed class MarkRecord
-    {
-        public int Count;
-        public double WeightKg;
-        public readonly Dictionary<string, int> NameFrequencies = new(StringComparer.OrdinalIgnoreCase);
-        public string BadNameExample = "";
-    }
-
-    public sealed class ResultRow
-    {
-        public string Mark { get; set; } = "";
-        public string Material { get; set; } = "";
-        public int Count { get; set; }
-        public double WeightKg { get; set; }
-        public string Status { get; set; } = "";
-    }
-
     public static class SteelProcessor
     {
-        public static (int UniqueMarks, int FixedNames, int SkippedTouchUp, int Dupes) ProcessFiles(
-            string[] filePaths, string outputExcelPath, IProgress<(int pct, string msg)> progress, CancellationToken ct)
+        private const int MAX_ROWS_PER_SHEET = 900_000;
+
+        // Точный список 5 исключаемых позиций из колонки V (индекс 21)
+        private static readonly HashSet<string> ExcludedColumnV = new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Painting of bolt connection",
+            "Touch up of primary steel structures for pipe racks",
+            "Touch up of primary steel structures for steel buildings and shelters",
+            "Touch up of secondary steel structures",
+            "Touch up primary metal structures for equipment"
+        };
+
+        public static (long KeptRows, long RemovedRows, int SheetsCreated, string FinalSavedPath) MergeAndFilterSheets(
+            string[] filePaths, string targetXlsbPath, bool isRussian, IProgress<(int pct, string msg)> progress, CancellationToken ct)
         {
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
 
-            var fileResults = new ConcurrentBag<Dictionary<string, MarkRecord>>();
-            var globalAccessIds = new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
-            int totalSkippedTouchUp = 0;
-            int totalDupes = 0;
-            int filesCompleted = 0;
+            long totalKept = 0;
+            long totalRemoved = 0;
+            int sheetIndex = 1;
+            int rowsInCurrentSheet = 0;
+            int maxColsDetected = 0;
 
-            progress?.Report((5, $"Запуск параллельного чтения {filePaths.Length} файлов..."));
+            var headerRows = new List<object?[]>();
+            var rowBuffer = new List<object?[]>(10_000);
 
-            Parallel.ForEach(filePaths, new ParallelOptions { CancellationToken = ct }, file =>
+            using var wbOut = new XLWorkbook();
+            var wsCurrent = wbOut.Worksheets.Add($"SteelStructureDATA_{sheetIndex}");
+
+            for (int f = 0; f < filePaths.Length; f++)
             {
-                var localDict = new Dictionary<string, MarkRecord>(StringComparer.OrdinalIgnoreCase);
-                int localTouchUp = 0;
-                int localDupes = 0;
+                ct.ThrowIfCancellationRequested();
+                string file = filePaths[f];
+                string fileName = Path.GetFileName(file);
+                int basePct = (f * 75) / filePaths.Length;
+
+                progress?.Report((basePct, isRussian
+                    ? $"Чтение файла {f + 1}/{filePaths.Length}: {fileName}"
+                    : $"Reading file {f + 1}/{filePaths.Length}: {fileName}"));
 
                 using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1048576, FileOptions.SequentialScan);
                 using var reader = ExcelReaderFactory.CreateReader(stream);
@@ -62,272 +63,180 @@ namespace SteelMarksCompiler
                     while (reader.Read())
                     {
                         rowIdx++;
-                        if (rowIdx < 5) continue;
-                        if (reader.FieldCount < 33) continue;
+                        int fieldCount = reader.FieldCount;
+                        if (fieldCount > maxColsDetected) maxColsDetected = fieldCount;
 
-                        if (rowIdx % 25000 == 0) ct.ThrowIfCancellationRequested();
+                        // Захватываем оригинальную шапку (строки 1-4) из первого файла
+                        if (rowIdx <= 4)
+                        {
+                            if (f == 0)
+                            {
+                                var hdr = new object?[fieldCount];
+                                for (int c = 0; c < fieldCount; c++) hdr[c] = reader.GetValue(c);
+                                headerRows.Add(hdr);
 
-                        string disc = GetStr(reader, 32); // AG
-                        if (!disc.Contains("Steel Structures", StringComparison.OrdinalIgnoreCase) &&
-                            !disc.Contains("металлоконструкции", StringComparison.OrdinalIgnoreCase))
+                                if (rowIdx == 4)
+                                    WriteHeaderToSheet(wsCurrent, headerRows);
+                            }
                             continue;
+                        }
 
-                        // Фильтр подкраски Touch-up (AE = 0)
-                        if (GetStr(reader, 30) == "0")
+                        if (rowIdx % 25_000 == 0)
                         {
-                            localTouchUp++;
+                            ct.ThrowIfCancellationRequested();
+                            progress?.Report((basePct, isRussian
+                                ? $"Файл {f + 1}/{filePaths.Length} ({fileName}) | Сохранено строк: {totalKept:N0} | Лист #{sheetIndex}"
+                                : $"File {f + 1}/{filePaths.Length} ({fileName}) | Kept rows: {totalKept:N0} | Sheet #{sheetIndex}"));
+                        }
+
+                        // Проверяем колонку V (0-based индекс = 21)
+                        string colV = fieldCount > 21 ? (reader.GetValue(21)?.ToString()?.Trim() ?? "") : "";
+                        if (colV.Length > 0 && ExcludedColumnV.Contains(colV))
+                        {
+                            totalRemoved++;
                             continue;
                         }
 
-                        // Контроль дублей по Access ID (AI)
-                        if (reader.FieldCount > 34)
+                        // Копируем всю строку целиком без изменений
+                        var rowData = new object?[fieldCount];
+                        for (int c = 0; c < fieldCount; c++)
+                            rowData[c] = reader.GetValue(c);
+
+                        rowBuffer.Add(rowData);
+                        totalKept++;
+                        rowsInCurrentSheet++;
+
+                        if (rowBuffer.Count >= 10_000)
                         {
-                            string accessId = GetStr(reader, 34);
-                            if (accessId.Length > 0 && !globalAccessIds.TryAdd(accessId, 0))
-                            {
-                                localDupes++;
-                                continue;
-                            }
+                            FlushBufferToSheet(wsCurrent, rowBuffer, rowsInCurrentSheet - rowBuffer.Count);
+                            rowBuffer.Clear();
                         }
 
-                        // COMPONENT TAG (L = 11)
-                        string cleanMark = CleanComponentTag(GetStr(reader, 11));
-                        if (cleanMark.Length == 0) continue;
-
-                        string matName = CleanSpacesFast(GetStr(reader, 19)); // T
-                        string unit1 = GetStr(reader, 23);                     // X
-                        string unit2 = GetStr(reader, 25);                     // Z
-                        double qty1 = GetDouble(reader, 22);                   // W
-                        double qty2 = GetDouble(reader, 24);                   // Y
-
-                        double weightKg = (IsSquareMeter(unit1) && IsKilogram(unit2) && qty2 > 0)
-                            ? qty2
-                            : (IsTon(unit1) ? qty1 * 1000.0 : qty1);
-
-                        if (!localDict.TryGetValue(cleanMark, out var rec))
+                        // Достигнут лимит 900,000 строк -> создаем новый лист
+                        if (rowsInCurrentSheet >= MAX_ROWS_PER_SHEET)
                         {
-                            rec = new MarkRecord();
-                            localDict[cleanMark] = rec;
-                        }
-
-                        rec.Count++;
-                        rec.WeightKg += weightKg;
-
-                        if (matName.Length > 0)
-                        {
-                            if (IsTechnicalCodeFast(matName, cleanMark))
+                            if (rowBuffer.Count > 0)
                             {
-                                if (rec.BadNameExample.Length == 0) rec.BadNameExample = matName;
+                                FlushBufferToSheet(wsCurrent, rowBuffer, rowsInCurrentSheet - rowBuffer.Count);
+                                rowBuffer.Clear();
                             }
-                            else
-                            {
-                                rec.NameFrequencies.TryGetValue(matName, out int c);
-                                rec.NameFrequencies[matName] = c + 1;
-                            }
+
+                            FormatSheetHeaderAndFreeze(wsCurrent, maxColsDetected);
+                            sheetIndex++;
+                            rowsInCurrentSheet = 0;
+                            wsCurrent = wbOut.Worksheets.Add($"SteelStructureDATA_{sheetIndex}");
+                            WriteHeaderToSheet(wsCurrent, headerRows);
                         }
                     }
                     break;
                 } while (reader.NextResult());
-
-                fileResults.Add(localDict);
-                Interlocked.Add(ref totalSkippedTouchUp, localTouchUp);
-                Interlocked.Add(ref totalDupes, localDupes);
-
-                int done = Interlocked.Increment(ref filesCompleted);
-                int pct = 5 + (done * 70 / filePaths.Length);
-                progress?.Report((pct, $"Обработано файлов: {done} из {filePaths.Length}"));
-            });
-
-            ct.ThrowIfCancellationRequested();
-            progress?.Report((80, "Объединение данных и сверка наименований..."));
-
-            var masterDict = new Dictionary<string, MarkRecord>(StringComparer.OrdinalIgnoreCase);
-            foreach (var part in fileResults)
-            {
-                foreach (var kvp in part)
-                {
-                    if (!masterDict.TryGetValue(kvp.Key, out var target))
-                    {
-                        masterDict[kvp.Key] = kvp.Value;
-                    }
-                    else
-                    {
-                        target.Count += kvp.Value.Count;
-                        target.WeightKg += kvp.Value.WeightKg;
-                        if (target.BadNameExample.Length == 0) target.BadNameExample = kvp.Value.BadNameExample;
-                        foreach (var nf in kvp.Value.NameFrequencies)
-                        {
-                            target.NameFrequencies.TryGetValue(nf.Key, out int cur);
-                            target.NameFrequencies[nf.Key] = cur + nf.Value;
-                        }
-                    }
-                }
             }
 
-            progress?.Report((90, "Пакетная выгрузка в Excel..."));
-            int fixedCount = ExportFastToExcel(masterDict, outputExcelPath, filePaths.Length, totalSkippedTouchUp, totalDupes);
-            progress?.Report((100, "Готово!"));
+            if (rowBuffer.Count > 0)
+            {
+                FlushBufferToSheet(wsCurrent, rowBuffer, rowsInCurrentSheet - rowBuffer.Count);
+                rowBuffer.Clear();
+            }
+            FormatSheetHeaderAndFreeze(wsCurrent, maxColsDetected);
 
-            return (masterDict.Count, fixedCount, totalSkippedTouchUp, totalDupes);
+            string tempXlsx = Path.Combine(Path.GetTempPath(), $"merge_tmp_{Guid.NewGuid():N}.xlsx");
+            progress?.Report((80, isRussian ? "Сохранение промежуточного файла..." : "Writing intermediate workbook..."));
+            wbOut.SaveAs(tempXlsx);
+
+            progress?.Report((90, isRussian ? "Конвертация в бинарный формат .xlsb..." : "Converting to binary .xlsb format..."));
+            string finalPath = ConvertXlsxToXlsb(tempXlsx, targetXlsbPath);
+
+            try { if (File.Exists(tempXlsx)) File.Delete(tempXlsx); } catch { }
+
+            progress?.Report((100, isRussian ? "Готово!" : "Completed!"));
+            return (totalKept, totalRemoved, sheetIndex, finalPath);
         }
-        private static int ExportFastToExcel(
-            Dictionary<string, MarkRecord> marksDict, string outputPath, int filesCount, int skippedTouchUp, int dupes)
+        private static void WriteHeaderToSheet(IXLWorksheet ws, List<object?[]> headerRows)
         {
-            int fixedCount = 0;
-            var rows = new List<ResultRow>(marksDict.Count);
-
-            foreach (var kvp in marksDict.OrderBy(x => x.Key, StringComparer.OrdinalIgnoreCase))
+            for (int r = 0; r < headerRows.Count; r++)
             {
-                string mark = kvp.Key;
-                var rec = kvp.Value;
-                string bestMat = "";
-                string status = "ОК";
-
-                if (rec.NameFrequencies.Count > 0)
+                var row = headerRows[r];
+                for (int c = 0; c < row.Length; c++)
                 {
-                    bestMat = rec.NameFrequencies.OrderByDescending(x => x.Value).First().Key;
-                    if (rec.NameFrequencies.Count > 1)
-                    {
-                        var others = string.Join("; ", rec.NameFrequencies.Keys.Where(k => !k.Equals(bestMat, StringComparison.OrdinalIgnoreCase)));
-                        status = $"Сверено (отброшено: {others})";
-                        fixedCount++;
-                    }
-                    else if (rec.BadNameExample.Length > 0)
-                    {
-                        status = $"Сверено (очищен шифр: {rec.BadNameExample})";
-                        fixedCount++;
-                    }
+                    if (row[c] != null)
+                        ws.Cell(r + 1, c + 1).Value = XLCellValue.FromObject(row[c]);
                 }
-                else if (rec.BadNameExample.Length > 0)
-                {
-                    bestMat = rec.BadNameExample;
-                    status = "Требует проверки (в БД шифр)";
-                    fixedCount++;
-                }
-                else
-                {
-                    bestMat = "Не заполнено в БД";
-                    status = "Пустое наименование";
-                    fixedCount++;
-                }
-
-                rows.Add(new ResultRow
-                {
-                    Mark = mark,
-                    Material = bestMat,
-                    Count = rec.Count,
-                    WeightKg = rec.WeightKg,
-                    Status = status
-                });
             }
+        }
 
-            using var wb = new XLWorkbook();
-            var ws = wb.Worksheets.Add("Свод_Марок_МК");
-            ws.Style.Font.FontName = "Segoe UI";
-            ws.Style.Font.FontSize = 10;
+        private static void FlushBufferToSheet(IXLWorksheet ws, List<object?[]> buffer, int startOffset)
+        {
+            int startExcelRow = 5 + startOffset;
+            for (int r = 0; r < buffer.Count; r++)
+            {
+                var row = buffer[r];
+                int targetRow = startExcelRow + r;
+                for (int c = 0; c < row.Length; c++)
+                {
+                    if (row[c] != null)
+                        ws.Cell(targetRow, c + 1).Value = XLCellValue.FromObject(row[c]);
+                }
+            }
+        }
 
-            ws.Range("A1:E1").Merge().Value = "СВОДНАЯ ВЕДОМОСТЬ УНИКАЛЬНЫХ МАРОК МК (ПО COMPONENT TAG СО СВЕРКОЙ)";
-            var banner = ws.Range("A1:E1");
-            banner.Style.Font.FontSize = 13;
-            banner.Style.Font.Bold = true;
-            banner.Style.Font.FontColor = XLColor.White;
-            banner.Style.Fill.BackgroundColor = XLColor.FromArgb(31, 78, 120);
-            banner.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
-            ws.Row(1).Height = 32;
-
-            ws.Range("A2:E2").Merge().Value = $"Файлов БД: {filesCount} | Уникальных марок: {marksDict.Count:N0} | Сверено названий: {fixedCount:N0} | Без Touch-up: {skippedTouchUp:N0} | Дублей: {dupes:N0}";
-            ws.Range("A2:E2").Style.Font.Italic = true;
-            ws.Range("A2:E2").Style.Fill.BackgroundColor = XLColor.FromArgb(242, 244, 248);
-            ws.Row(2).Height = 20;
-
-            string[] headers = { "Уникальная марка", "Наименование конструкции", "Количество общее, шт", "Общий вес конструкций, кг", "Статус сверки наименования" };
-            for (int c = 0; c < headers.Length; c++)
-                ws.Cell(4, c + 1).Value = headers[c];
+        private static void FormatSheetHeaderAndFreeze(IXLWorksheet ws, int colCount)
+        {
+            if (colCount < 1) colCount = 35;
+            var hdrRange = ws.Range(1, 1, 4, colCount);
+            hdrRange.Style.Font.FontName = "Segoe UI";
+            hdrRange.Style.Font.FontSize = 9;
+            hdrRange.Style.Font.Bold = true;
+            hdrRange.Style.Fill.BackgroundColor = XLColor.FromArgb(31, 78, 120);
+            hdrRange.Style.Font.FontColor = XLColor.White;
+            hdrRange.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+            hdrRange.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+            hdrRange.Style.Alignment.WrapText = true;
             ws.Row(4).Height = 28;
-
-            if (rows.Count > 0)
-            {
-                ws.Cell(5, 1).InsertData(rows);
-
-                int lastRow = 4 + rows.Count;
-                ws.Range(5, 1, lastRow, 1).Style.NumberFormat.Format = "@";
-
-                var table = ws.Range(4, 1, lastRow, 5).CreateTable("Tbl_VerifiedMarks");
-                table.Theme = XLTableTheme.TableStyleMedium2;
-                table.ShowTotalsRow = true;
-                table.Field(0).TotalsRowFunction = XLTotalsRowFunction.Count;
-                table.Field(2).TotalsRowFunction = XLTotalsRowFunction.Sum;
-                table.Field(3).TotalsRowFunction = XLTotalsRowFunction.Sum;
-
-                ws.Column(3).Style.NumberFormat.Format = "#,##0";
-                ws.Column(4).Style.NumberFormat.Format = "#,##0.00";
-            }
-
             ws.SheetView.FreezeRows(4);
-            ws.Columns(1, 5).AdjustToContents(12, 60);
-
-            wb.SaveAs(outputPath);
-            return fixedCount;
         }
 
-        private static string CleanComponentTag(string raw)
+        private static string ConvertXlsxToXlsb(string sourceXlsx, string targetXlsb)
         {
-            if (raw.Length == 0) return "";
-            ReadOnlySpan<char> span = raw.AsSpan().Trim();
-            int slashIdx = span.LastIndexOf('/');
-            if (slashIdx > 0 && span.Length - slashIdx <= 5)
+            Type? excelType = Type.GetTypeFromProgID("Excel.Application");
+            if (excelType == null)
             {
-                bool allDigits = true;
-                for (int i = slashIdx + 1; i < span.Length; i++)
-                {
-                    if (!char.IsDigit(span[i])) { allDigits = false; break; }
-                }
-                if (allDigits) span = span[..slashIdx].Trim();
+                string fallbackXlsx = Path.ChangeExtension(targetXlsb, ".xlsx");
+                File.Copy(sourceXlsx, fallbackXlsx, true);
+                return fallbackXlsx;
             }
 
-            Span<char> buf = span.Length <= 256 ? stackalloc char[span.Length] : new char[span.Length];
-            for (int i = 0; i < span.Length; i++)
+            dynamic? excelApp = null;
+            dynamic? workbooks = null;
+            dynamic? wb = null;
+
+            try
             {
-                char ch = char.ToUpperInvariant(span[i]);
-                buf[i] = ch switch
-                {
-                    'А' => 'A', 'В' => 'B', 'Е' => 'E', 'К' => 'K', 'М' => 'M',
-                    'Н' => 'H', 'О' => 'O', 'Р' => 'P', 'С' => 'C', 'Т' => 'T', 'Х' => 'X',
-                    _ => ch
-                };
+                excelApp = Activator.CreateInstance(excelType);
+                excelApp!.Visible = false;
+                excelApp.DisplayAlerts = false;
+                excelApp.ScreenUpdating = false;
+
+                workbooks = excelApp.Workbooks;
+                wb = workbooks.Open(sourceXlsx);
+
+                // 50 = xlExcel12 (.xlsb бинарный формат)
+                wb.SaveAs(targetXlsb, 50);
+                wb.Close(false);
+                excelApp.Quit();
+                return targetXlsb;
             }
-            return new string(buf);
-        }
-
-        private static string CleanSpacesFast(string txt)
-        {
-            if (txt.Length == 0) return "";
-            txt = txt.Trim();
-            while (txt.Contains("  ")) txt = txt.Replace("  ", " ");
-            return txt;
-        }
-
-        private static bool IsTechnicalCodeFast(string mat, string mark)
-        {
-            if (mat.Length >= 3 && (mat[0] == 'G' || mat[0] == 'g') && char.IsDigit(mat[1]) && mat[2] == '-') return true;
-            if (mat.StartsWith("R-", StringComparison.OrdinalIgnoreCase) || mat.StartsWith("GLE-", StringComparison.OrdinalIgnoreCase)) return true;
-            return mat.Contains(mark, StringComparison.OrdinalIgnoreCase);
-        }
-
-        private static bool IsSquareMeter(string u) => u.Equals("m2", StringComparison.OrdinalIgnoreCase) || u.Equals("м2", StringComparison.OrdinalIgnoreCase);
-        private static bool IsKilogram(string u) => u.Equals("kg", StringComparison.OrdinalIgnoreCase) || u.Equals("кг", StringComparison.OrdinalIgnoreCase);
-        private static bool IsTon(string u) => u.Equals("t", StringComparison.OrdinalIgnoreCase) || u.Equals("т", StringComparison.OrdinalIgnoreCase) || u.Equals("ton", StringComparison.OrdinalIgnoreCase);
-
-        private static string GetStr(IExcelDataReader r, int idx) => r.GetValue(idx)?.ToString()?.Trim() ?? "";
-
-        private static double GetDouble(IExcelDataReader r, int idx)
-        {
-            var val = r.GetValue(idx);
-            if (val is null) return 0;
-            if (val is double d) return d;
-            string s = val.ToString()!.Replace(',', '.');
-            double.TryParse(s, NumberStyles.Any, CultureInfo.InvariantCulture, out double res);
-            return res;
+            catch
+            {
+                string fallbackXlsx = Path.ChangeExtension(targetXlsb, ".xlsx");
+                File.Copy(sourceXlsx, fallbackXlsx, true);
+                return fallbackXlsx;
+            }
+            finally
+            {
+                if (wb != null) Marshal.FinalReleaseComObject(wb);
+                if (workbooks != null) Marshal.FinalReleaseComObject(workbooks);
+                if (excelApp != null) Marshal.FinalReleaseComObject(excelApp);
+            }
         }
     }
 }
