@@ -6,13 +6,12 @@
     <UseWindowsForms>true</UseWindowsForms>
     <ImplicitUsings>enable</ImplicitUsings>
     <OptimizationPreference>Speed</OptimizationPreference>
-    <TieredCompilationQuickJit>true</TieredCompilationQuickJit>
 
-    <AssemblyTitle>Steel Marks Compiler</AssemblyTitle>
-    <Product>Steel Structures BOM Aggregator</Product>
-    <Description>Инструмент сверки и сводной статистики металлоконструкций</Description>
+    <AssemblyTitle>SteelStructureDATA Merger</AssemblyTitle>
+    <Product>SteelStructureDATA Merger &amp; Filter</Product>
+    <Description>Multi-workbook SteelStructureDATA merger with Touch-up filtering and XLSB export</Description>
     <Company>Engineering Tools</Company>
-    <Version>2.0.0</Version>
+    <Version>3.0.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
