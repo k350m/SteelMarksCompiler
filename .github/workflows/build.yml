@@ -1,9 +1,12 @@
-name: Build Windows EXE
+name: Build and Release Windows EXE
 
 on:
   push:
     branches: [ "main" ]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -21,8 +24,20 @@ jobs:
     - name: Publish Portable App
       run: dotnet publish SteelMarksCompiler.csproj -c Release -r win-x64 --self-contained true -p:PublishSingleFile=false -o ./release_folder
 
-    - name: Upload Ready EXE Archive
-      uses: actions/upload-artifact@v4
+    - name: Create ZIP Archive
+      shell: pwsh
+      run: Compress-Archive -Path ./release_folder/* -DestinationPath ./SteelMarksCompiler-Windows-x64.zip -Force
+
+    - name: Publish to GitHub Releases
+      uses: softprops/action-gh-release@v2
       with:
-        name: SteelMarksCompiler-Windows
-        path: ./release_folder
+        tag_name: v2.0.${{ github.run_number }}
+        name: Release v2.0.${{ github.run_number }}
+        body: |
+          Автоматическая сборка **Steel Marks Compiler** (Windows x64 Portable).
+          
+          ### Как запустить:
+          1. Скачайте архив `SteelMarksCompiler-Windows-x64.zip` ниже.
+          2. Распакуйте в любую папку.
+          3. Запустите `SteelMarksCompiler.exe` (права администратора не требуются).
+        files: ./SteelMarksCompiler-Windows-x64.zip
